@@ -176,6 +176,26 @@ One way to check if this plugin is working is to set a short break interval,
 and create an event on your calendar.  break-time should not start a break
 while an event is taking place.
 
+If a calendar event is preventing a break, you can tell break-time to ignore
+that event without changing its description. These commands are available on
+the development branch, but not in the 0.1.2 release. After configuring the
+plugin as above, list the events near the current time:
+
+```console
+$ break-time google-calendar list-events
+example@gmail.com:
+    - id: Some("abc123"), summary: Some("Team meeting")
+```
+
+Copy the ID from inside `Some("…")` and pass it to `ignore-event`:
+
+```console
+$ break-time google-calendar ignore-event "abc123"
+```
+
+This sets a private property on that Google Calendar event. The event stays
+on your calendar, but it no longer prevents a break.
+
 ## Why
 
 I noticed I was sitting in front of my computer for excessively long periods of
