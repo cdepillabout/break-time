@@ -71,10 +71,11 @@ break-time is over, or you press the spacebar 400 times.
 
 ### Plugins
 
-break-time has plugins that are used to prevent a break from occurring.  Right
-before a break is about to occur, break-time queries all the plugins and asks
-if it is really okay to start a break.  This section explains how the plugins
-work and how to configure them.
+break-time checks its plugins before it shows the tray countdown. If this
+check does not allow a break, break-time reschedules it for ten minutes
+from that check. It checks again before the break starts in case things have
+changed since the countdown began. This section explains how the plugins work
+and how to configure them.
 
 #### X Window Titles (Video Chat)
 
