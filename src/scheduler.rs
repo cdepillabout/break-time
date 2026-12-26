@@ -413,7 +413,7 @@ mod tests {
 
     #[test]
     fn veto_or_plugin_error_defers_before_displaying_countdown() {
-        for response in [Ok(CanBreak::No), Err("synthetic plugin failure")] {
+        for &response in &[Ok(CanBreak::No), Err("synthetic plugin failure")] {
             let (_control, controls) = channel();
             let time = Duration::from_secs(60);
             let (mut scheduler, messages) = fake_scheduler(
@@ -484,7 +484,7 @@ mod tests {
     #[test]
     fn pause_and_idle_restart_do_not_run_precheck() {
         let time = Duration::from_secs(60);
-        for message in [InnerMsg::Pause, InnerMsg::HasBeenIdle] {
+        for message in vec![InnerMsg::Pause, InnerMsg::HasBeenIdle] {
             let paused = matches!(message, InnerMsg::Pause);
             let (control, controls) = channel();
             control.send(message).unwrap();
