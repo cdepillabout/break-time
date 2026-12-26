@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::config::Config;
 use crate::prelude::*;
+use crate::scheduler::VISIBLE_COUNTDOWN;
 use crate::Msg;
 
 static IMG: &[u8] = include_bytes!("../imgs/clock.png");
@@ -363,7 +364,7 @@ impl Tray {
     }
 
     pub fn update_time_remaining(&self, remaining_time: Duration) {
-        if remaining_time <= Duration::from_secs(5 * 60) {
+        if remaining_time <= VISIBLE_COUNTDOWN {
             self.render_time_remaining_before_break(remaining_time);
         }
 

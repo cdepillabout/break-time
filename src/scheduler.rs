@@ -12,6 +12,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(crate) const VISIBLE_COUNTDOWN: Duration = Duration::from_secs(5 * 60);
+const DEFERRED_BREAK_WAIT: Duration = Duration::from_secs(10 * 60);
+
 #[derive(Copy, Clone, Debug)]
 pub enum Msg {
     Start,
@@ -182,58 +185,58 @@ impl Scheduler {
         }
     }
 
+    fn plugins_allow_break(&self) -> bool {
+        let (can_break, errors) = self.plugins.can_break_now();
+        if !errors.is_empty() {
+            println!("There have been some errors from our plugins:");
+            for error in errors {
+                println!("{}", error);
+            }
+            return false;
+        }
+        can_break
+            .expect("If there are no errors, then we should always get a response to can_break")
+            .into_bool()
+    }
+
     fn wait_until_break(&mut self) -> WaitUntilBreakResult {
+        let mut wait_time = self.time_until_break;
         loop {
-            let waiting_result = self.send_msgs_while_waiting();
-            match waiting_result {
+            match self.send_msgs_while_waiting(wait_time) {
                 WaitingResult::Finished => {
-                    println!(
-                        "Scheduler successfully finished sleeping, checking if it can break now..."
-                    );
-                    let (opt_can_break, errs) = self.plugins.can_break_now();
-                    if errs.is_empty() {
-                        match opt_can_break {
-                            None => panic!("If there are no errors, then we should always get a response to can_break"),
-                            Some(can_break) => {
-                                if can_break.into_bool() {
-                                    println!("Scheduler realized it was able to break, so sending a message.");
-                                    self.sender.send(super::Msg::StartBreak).expect("TODO: figure out what to do about channels potentially failing");
-                                    return WaitUntilBreakResult::FinishedWaiting;
-                                }
-                                println!("Could not break right now, so sleeping again...");
-                            }
-                        }
-                    } else {
-                        println!(
-                            "There have been some errors from our plugins:"
+                    println!("Scheduler successfully finished sleeping, checking if it can break now...");
+                    if self.plugins_allow_break() {
+                        println!("Scheduler realized it was able to break, so sending a message.");
+                        self.sender.send(super::Msg::StartBreak).expect(
+                            "TODO: figure out what to do about channels potentially failing",
                         );
-                        for e in errs {
-                            println!("{}", e);
-                        }
-                        println!("Sleeping again just to be safe...");
+                        return WaitUntilBreakResult::FinishedWaiting;
                     }
+                    println!("Could not break right now, so sleeping again...");
+                    wait_time = self.time_until_break;
+                }
+                WaitingResult::Deferred => {
+                    wait_time = DEFERRED_BREAK_WAIT;
                 }
                 WaitingResult::NeedToRestart => {
-                    // Just let this loop restart.
-                    println!(
-                        "Scheduler got a message to restart sleeping again, probably because X has been idle..."
-                    );
+                    println!("Scheduler got a message to restart sleeping again, probably because X has been idle...");
+                    wait_time = self.time_until_break;
                 }
-                WaitingResult::Paused => {
-                    return WaitUntilBreakResult::Paused;
-                }
+                WaitingResult::Paused => return WaitUntilBreakResult::Paused,
             }
         }
     }
 
-    fn send_msgs_while_waiting(&mut self) -> WaitingResult {
+    fn send_msgs_while_waiting(
+        &mut self,
+        wait_time: Duration,
+    ) -> WaitingResult {
         self.sender.send(super::Msg::ResetSysTrayIcon).expect(
             "TODO: figure out what to do about channels potentially failing",
         );
-        let mut remaining_time = self.time_until_break;
-        for period in
-            create_periods_to_send_time_left_message(self.time_until_break)
-        {
+        let mut remaining_time = wait_time;
+        let mut checked_countdown = false;
+        for period in create_periods_to_send_time_left_message(wait_time) {
             let opt_time_to_sleep = remaining_time.checked_sub(period);
             println!("In send_msgs_while_waiting loop for period {:?}, remaining_time: {:?}, time_to_sleep: {:?}", period, remaining_time, opt_time_to_sleep);
             match opt_time_to_sleep {
@@ -257,6 +260,7 @@ impl Scheduler {
                             {
                                 return WaitingResult::NeedToRestart;
                             }
+                            continue;
                         }
                         Ok(InnerMsg::Pause) => {
                             println!("\tIn send_msgs_while_waiting loop for period {:?}, remaining_time: {:?}, time_to_sleep: {:?}, got Pause message",
@@ -269,12 +273,6 @@ impl Scheduler {
 
                             self.idle_detection_enabled
                                 .store(true, Ordering::Relaxed);
-
-                            // TODO: This doesn't logically belong here.
-                            self.sender.send(
-                                super::Msg::TimeRemainingBeforeBreak(period),
-                            ).expect("TODO: figure out what to do about channels potentially failing");
-                            remaining_time -= time_to_sleep;
                         }
                         Ok(InnerMsg::DisableIdleDetector) => {
                             println!("\tIn send_msgs_while_waiting loop for period {:?}, remaining_time: {:?}, time_to_sleep: {:?}, got DisableIdleDetector message",
@@ -282,22 +280,29 @@ impl Scheduler {
 
                             self.idle_detection_enabled
                                 .store(false, Ordering::Relaxed);
-
-                            // TODO: This doesn't logically belong here.
-                            self.sender.send(
-                                super::Msg::TimeRemainingBeforeBreak(period),
-                            ).expect("TODO: figure out what to do about channels potentially failing");
-                            remaining_time -= time_to_sleep;
                         }
                         Err(_) => {
                             println!("\tIn send_msgs_while_waiting loop for period {:?}, remaining_time: {:?}, time_to_sleep: {:?}, timeout no message",
                                 period, remaining_time, opt_time_to_sleep);
-                            self.sender.send(
-                                super::Msg::TimeRemainingBeforeBreak(period),
-                            ).expect("TODO: figure out what to do about channels potentially failing");
-                            remaining_time -= time_to_sleep;
                         }
                     }
+
+                    // A meeting can start after this check, so the scheduler
+                    // still checks the plugins again when the wait ends.
+                    if !checked_countdown && period <= VISIBLE_COUNTDOWN {
+                        // An immediate deadline needs the final check only.
+                        if period == Duration::from_secs(0) {
+                            continue;
+                        }
+                        if !self.plugins_allow_break() {
+                            return WaitingResult::Deferred;
+                        }
+                        checked_countdown = true;
+                    }
+                    self.sender
+                        .send(super::Msg::TimeRemainingBeforeBreak(period))
+                        .expect("TODO: figure out what to do about channels potentially failing");
+                    remaining_time -= time_to_sleep;
                 }
             }
         }
@@ -308,6 +313,7 @@ impl Scheduler {
 
 enum WaitingResult {
     Finished,
+    Deferred,
     NeedToRestart,
     Paused,
 }
@@ -340,6 +346,160 @@ fn create_periods_to_send_time_left_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::Msg as AppMsg;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    struct FakePlugin<F>(F);
+
+    impl<F> Plugin for FakePlugin<F>
+    where
+        F: Fn() -> Result<CanBreak, Box<dyn std::error::Error>>,
+    {
+        fn can_break_now(
+            &self,
+        ) -> Result<CanBreak, Box<dyn std::error::Error>> {
+            (self.0)()
+        }
+
+        fn name(&self) -> String {
+            "test".into()
+        }
+    }
+
+    fn fake_scheduler(
+        time: Duration,
+        plugin: impl Plugin + 'static,
+        controls: Receiver<InnerMsg>,
+    ) -> (Scheduler, glib::Receiver<AppMsg>) {
+        let (sender, messages) =
+            glib::MainContext::channel(glib::source::PRIORITY_DEFAULT);
+        let (_, break_ending_receiver) = channel();
+        (
+            Scheduler {
+                idle_detection_enabled: Arc::new(AtomicBool::new(true)),
+                sender,
+                plugins: Plugins(vec![Box::new(plugin)]),
+                time_until_break: time,
+                break_ending_receiver,
+                restart_wait_time_receiver: controls,
+                state: State::CountDownToBreak,
+            },
+            messages,
+        )
+    }
+
+    fn observe_tray<T>(
+        messages: glib::Receiver<AppMsg>,
+        run: impl FnOnce() -> T,
+    ) -> (T, Vec<AppMsg>) {
+        let context = glib::MainContext::new();
+        assert!(context.acquire());
+        let recorded = Rc::new(RefCell::new(Vec::new()));
+        let output = recorded.clone();
+        messages.attach(Some(&context), move |message| {
+            output.borrow_mut().push(message);
+            glib::source::Continue(true)
+        });
+        let result = run();
+        while context.pending() {
+            context.iteration(false);
+        }
+        context.release();
+        let messages = std::mem::take(&mut *recorded.borrow_mut());
+        (result, messages)
+    }
+
+    #[test]
+    fn veto_or_plugin_error_defers_before_displaying_countdown() {
+        for &response in &[Ok(CanBreak::No), Err("synthetic plugin failure")] {
+            let (_control, controls) = channel();
+            let time = Duration::from_secs(60);
+            let (mut scheduler, messages) = fake_scheduler(
+                time,
+                FakePlugin(move || response.map_err(Into::into)),
+                controls,
+            );
+            let (result, messages) = observe_tray(messages, || {
+                scheduler.send_msgs_while_waiting(time)
+            });
+            assert!(matches!(result, WaitingResult::Deferred));
+            assert!(matches!(messages.as_slice(), [AppMsg::ResetSysTrayIcon]));
+        }
+    }
+
+    #[test]
+    fn still_checks_at_deadline_without_checking_each_tick() {
+        let calls = Rc::new(Cell::new(0));
+        let plugin_calls = calls.clone();
+        let (control, controls) = channel();
+        let time = Duration::from_secs(2);
+        let (mut scheduler, messages) = fake_scheduler(
+            time,
+            FakePlugin(move || {
+                plugin_calls.set(plugin_calls.get() + 1);
+                if plugin_calls.get() == 1 {
+                    Ok(CanBreak::Yes)
+                } else {
+                    control.send(InnerMsg::Pause).unwrap();
+                    Ok(CanBreak::No)
+                }
+            }),
+            controls,
+        );
+        let (result, messages) =
+            observe_tray(messages, || scheduler.wait_until_break());
+        assert!(matches!(result, WaitUntilBreakResult::Paused));
+        assert_eq!(calls.get(), 2);
+        assert!(messages.iter().any(|message| matches!(message, AppMsg::TimeRemainingBeforeBreak(time) if *time == Duration::from_secs(1))));
+        assert!(!messages
+            .iter()
+            .any(|message| matches!(message, AppMsg::StartBreak)));
+    }
+
+    #[test]
+    fn immediate_deadline_checks_plugins_without_displaying_a_countdown() {
+        let calls = Rc::new(Cell::new(0));
+        let plugin_calls = calls.clone();
+        let (control, controls) = channel();
+        let (mut scheduler, messages) = fake_scheduler(
+            Duration::from_secs(0),
+            FakePlugin(move || {
+                plugin_calls.set(plugin_calls.get() + 1);
+                control.send(InnerMsg::Pause).unwrap();
+                Ok(CanBreak::No)
+            }),
+            controls,
+        );
+        let (result, messages) =
+            observe_tray(messages, || scheduler.wait_until_break());
+        assert!(matches!(result, WaitUntilBreakResult::Paused));
+        assert_eq!(calls.get(), 1);
+        assert!(messages
+            .iter()
+            .all(|message| matches!(message, AppMsg::ResetSysTrayIcon)));
+    }
+
+    #[test]
+    fn pause_and_idle_restart_do_not_run_precheck() {
+        let time = Duration::from_secs(60);
+        for message in vec![InnerMsg::Pause, InnerMsg::HasBeenIdle] {
+            let paused = matches!(message, InnerMsg::Pause);
+            let (control, controls) = channel();
+            control.send(message).unwrap();
+            let (mut scheduler, _messages) = fake_scheduler(
+                time,
+                FakePlugin(|| panic!("plugin must not run")),
+                controls,
+            );
+            assert!(match scheduler.send_msgs_while_waiting(time) {
+                WaitingResult::Paused => paused,
+                WaitingResult::NeedToRestart => !paused,
+                _ => false,
+            });
+        }
+    }
 
     #[test]
     fn test_periods_to_send_time_left_message() {
